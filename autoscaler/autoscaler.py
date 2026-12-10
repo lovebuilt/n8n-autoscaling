@@ -34,7 +34,11 @@ SCALE_DOWN_QUEUE_THRESHOLD = int(os.getenv('SCALE_DOWN_QUEUE_THRESHOLD'))
 
 POLLING_INTERVAL_SECONDS = int(os.getenv('POLLING_INTERVAL_SECONDS'))
 COOLDOWN_PERIOD_SECONDS = int(os.getenv('COOLDOWN_PERIOD_SECONDS'))
-SUBPROCESS_TIMEOUT_SECONDS = 120  # Timeout for docker compose commands
+# Timeout for docker compose commands. A scale-down waits for the worker to finish its jobs, and n8n dies at once on a
+# second stop signal, which is what the next try after this timeout sends it: keep it above the worker's own drain time.
+SUBPROCESS_TIMEOUT_SECONDS = int(os.getenv('SCALE_TIMEOUT_SECONDS') or 120)
+# true: remove a worker only while no job is running, so a scale-down never stops one in the middle
+SCALE_DOWN_ONLY_WHEN_IDLE = (os.getenv('SCALE_DOWN_ONLY_WHEN_IDLE') or 'false').lower() == 'true'
 
 last_scale_time = 0
 last_known_replicas = None  # Track replica changes for event-driven logging
@@ -75,6 +79,17 @@ def get_queue_length(r_conn):
     except Exception as e:
         logging.error(f"Unexpected error checking queue length: {e}. Assuming length 0.")
         return 0
+
+
+def may_scale_down(r_conn):
+    """With SCALE_DOWN_ONLY_WHEN_IDLE, only while no job is running; if that cannot be read, no."""
+    if not SCALE_DOWN_ONLY_WHEN_IDLE:
+        return True
+    try:
+        return r_conn.llen(f"{QUEUE_NAME_PREFIX}:{QUEUE_NAME}:active") == 0
+    except Exception as e:
+        logging.error(f"Could not read the running jobs: {e}. Not scaling down.")
+        return False
 
 
 def get_current_replicas(docker_client, service_name, project_name):
@@ -272,7 +287,7 @@ def main():
                 ):
                     last_scale_time = current_time
                     scaled = True
-            elif queue_len < SCALE_DOWN_QUEUE_THRESHOLD and current_reps > MIN_REPLICAS:
+            elif queue_len < SCALE_DOWN_QUEUE_THRESHOLD and current_reps > MIN_REPLICAS and may_scale_down(r_conn):
                 new_replicas = max(current_reps - 1, MIN_REPLICAS) # Scale one by one
                 logging.info(f"Condition met for SCALE DOWN. Queue: {queue_len} < {SCALE_DOWN_QUEUE_THRESHOLD}. Replicas: {current_reps} > {MIN_REPLICAS}.")
                 if scale_worker_with_runner(

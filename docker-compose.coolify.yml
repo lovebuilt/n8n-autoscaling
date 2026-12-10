@@ -1,0 +1,202 @@
+# n8n in queue mode with autoscaled workers, for Coolify: an application with the "Docker Compose" build pack and
+# raw deployment on. Coolify's normal parser gives every service a fixed container_name, and Docker Compose will
+# not run two containers of such a service, so scaling works in raw mode only.
+#
+# Databases are not here: n8n's Postgres already runs on DATA_NETWORK, an existing Docker network.
+# No secret, address or name of a server is in this file. Those are the application's settings in Coolify
+# (every ${NAME:?} below must be set there). Passwords and keys are files on the server, mounted read only:
+#   N8N_SECRETS_DIR         n8n-db.pw, n8n-encryption-key, redis.pw   (readable by uid 1000)
+#   REDIS_SECRETS_DIR       redis.conf, one line "requirepass <the same password>", and redis.pw (uid 999)
+#   AUTOSCALER_SECRETS_DIR  redis.pw                                  (root)
+#
+# A Redeploy or Stop in Coolify ends every container after Coolify's own stop time (30 s unless changed, 1 h at
+# most), whatever stop_grace_period says. Never press either while a long workflow runs.
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+
+x-n8n-env: &n8n-env
+  EXECUTIONS_MODE: queue
+  OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS: "true"
+  QUEUE_BULL_REDIS_HOST: redis
+  QUEUE_BULL_REDIS_PASSWORD_FILE: /run/n8n-secrets/redis.pw
+  QUEUE_HEALTH_CHECK_ACTIVE: "true"
+  # how long a stopping process may finish its running jobs, in seconds
+  N8N_GRACEFUL_SHUTDOWN_TIMEOUT: ${N8N_DRAIN_SECONDS:-14400}
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: ${POSTGRES_HOST:?}
+  DB_POSTGRESDB_PORT: "5432"
+  DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:-n8n}
+  DB_POSTGRESDB_USER: ${POSTGRES_USER:-n8n}
+  DB_POSTGRESDB_PASSWORD_FILE: /run/n8n-secrets/n8n-db.pw
+  N8N_ENCRYPTION_KEY_FILE: /run/n8n-secrets/n8n-encryption-key
+  # several processes share the files of a run through the database, never through one container's disk
+  N8N_DEFAULT_BINARY_DATA_MODE: database
+  GENERIC_TIMEZONE: ${TIMEZONE:-UTC}
+  TZ: ${TIMEZONE:-UTC}
+  N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+  N8N_PORT: "5678"
+  N8N_LISTEN_ADDRESS: 0.0.0.0
+  N8N_HOST: ${N8N_HOST:?}
+  N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL:?}
+  WEBHOOK_URL: ${WEBHOOK_URL:?}
+  N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-true}
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+  N8N_COMMUNITY_PACKAGES_ENABLED: "false"
+  N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES: "true"
+  N8N_RESTRICT_FILE_ACCESS_TO: /home/node/.n8n-files
+  NODE_FUNCTION_ALLOW_BUILTIN: ${NODE_FUNCTION_ALLOW_BUILTIN:-}
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+  N8N_TEMPLATES_ENABLED: "false"
+  N8N_HIRING_BANNER_ENABLED: "false"
+  N8N_PUBLIC_API_SWAGGERUI_DISABLED: "true"
+  EXECUTIONS_DATA_PRUNE: "true"
+  EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-720}
+  N8N_LOG_LEVEL: info
+
+x-n8n: &n8n
+  image: ${N8N_IMAGE:?}
+  restart: unless-stopped
+  environment: *n8n-env
+  # Only the main part gets n8n's data folder (below). Shared with workers, a starting worker reads the others' event
+  # log there and marks every run in progress as crashed (seen on n8n 3.4.4).
+  volumes:
+    - ${N8N_SECRETS_DIR:?}:/run/n8n-secrets:ro
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 1024
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 20s
+    timeout: 10s
+    retries: 10
+    start_period: 60s
+  logging: *logging
+
+networks:
+  # the queue: only these containers are on it, and it has no way out
+  queue:
+    driver: bridge
+    internal: true
+  data:
+    external: true
+    name: ${DATA_NETWORK:?}
+
+volumes:
+  redis_data:
+    driver: local
+
+services:
+  redis:
+    image: ${REDIS_IMAGE:-redis:8-alpine}
+    restart: unless-stopped
+    user: "999:1000"
+    command: ["redis-server", "/run/redis-secrets/redis.conf", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+      - ${REDIS_SECRETS_DIR:?}:/run/redis-secrets:ro
+    networks: [queue]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    healthcheck:
+      # the password goes in by the environment of this one command, never as an argument
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/redis-secrets/redis.pw) redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging: *logging
+
+  n8n:
+    <<: *n8n
+    volumes:
+      - ${N8N_DATA_DIR:?}:/home/node/.n8n
+      - ${N8N_SECRETS_DIR:?}:/run/n8n-secrets:ro
+    stop_grace_period: 90s
+    depends_on:
+      redis: {condition: service_healthy}
+    ports:
+      - "${N8N_BIND_IP:?}:${N8N_BIND_PORT:-5678}:5678"
+    networks:
+      queue:
+        priority: 0
+      data:
+        ipv4_address: ${N8N_MAIN_IP:?}
+    mem_limit: ${N8N_MAIN_MEMORY:-1g}
+    memswap_limit: ${N8N_MAIN_MEMORY:-1g}
+
+  # Takes outside webhooks. Off unless COMPOSE_PROFILES=webhook is set, because nothing sends it any.
+  n8n-webhook:
+    <<: *n8n
+    profiles: [webhook]
+    command: ["webhook"]
+    stop_grace_period: 90s
+    depends_on:
+      n8n: {condition: service_healthy}
+    networks:
+      queue:
+        priority: 0
+      data:
+        ipv4_address: ${N8N_WEBHOOK_IP:-}
+    mem_limit: 512m
+    memswap_limit: 512m
+
+  # Runs the work. Each worker carries its own Code-node runner (n8n's internal mode), so a scaled worker can
+  # never be left without one. Its address comes from the data network's own ip_range.
+  n8n-worker:
+    <<: *n8n
+    command: ["worker", "--concurrency=${N8N_WORKER_CONCURRENCY:-5}"]
+    stop_grace_period: ${N8N_WORKER_STOP_GRACE:-4h10m}
+    depends_on:
+      n8n: {condition: service_healthy}
+    networks:
+      queue:
+        priority: 0
+      data:
+        priority: 0
+    mem_limit: ${N8N_WORKER_MEMORY:-1536m}
+    memswap_limit: ${N8N_WORKER_MEMORY:-1536m}
+
+  n8n-autoscaler:
+    image: n8n-autoscaler:local
+    build:
+      context: .
+      dockerfile: autoscaler/Dockerfile
+    restart: unless-stopped
+    entrypoint: ["sh", "-c", "REDIS_PASSWORD=\"$$(cat /run/autoscaler-secrets/redis.pw)\"; export REDIS_PASSWORD; exec python -u autoscaler.py"]
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      QUEUE_NAME_PREFIX: bull
+      QUEUE_NAME: jobs
+      N8N_WORKER_SERVICE_NAME: n8n-worker
+      # no separate runner service: naming the worker twice is harmless
+      N8N_WORKER_RUNNER_SERVICE_NAME: n8n-worker
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:?}
+      MIN_REPLICAS: ${MIN_REPLICAS:-1}
+      MAX_REPLICAS: ${MAX_REPLICAS:-2}
+      SCALE_UP_QUEUE_THRESHOLD: ${SCALE_UP_QUEUE_THRESHOLD:-0}
+      SCALE_DOWN_QUEUE_THRESHOLD: ${SCALE_DOWN_QUEUE_THRESHOLD:-1}
+      POLLING_INTERVAL_SECONDS: ${POLLING_INTERVAL_SECONDS:-30}
+      COOLDOWN_PERIOD_SECONDS: ${COOLDOWN_PERIOD_SECONDS:-300}
+      # never take a worker away while any job runs; and if one starts in that instant, wait for it (4 h 20 min)
+      SCALE_DOWN_ONLY_WHEN_IDLE: "true"
+      SCALE_TIMEOUT_SECONDS: ${SCALE_TIMEOUT_SECONDS:-15600}
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      # Coolify's folder for this application, at its own path: the compose file and settings it deployed
+      - ${APP_DIR:?}:${APP_DIR:?}:ro
+      # the server's own Docker Compose, so a scale computes the same config as the deploy did and leaves a busy
+      # worker alone
+      - ${COMPOSE_PLUGIN:-/usr/libexec/docker/cli-plugins/docker-compose}:/usr/local/lib/docker/cli-plugins/docker-compose:ro
+      - ${AUTOSCALER_SECRETS_DIR:?}:/run/autoscaler-secrets:ro
+    depends_on:
+      redis: {condition: service_healthy}
+    networks: [queue]
+    mem_limit: 128m
+    memswap_limit: 128m
+    logging: *logging
